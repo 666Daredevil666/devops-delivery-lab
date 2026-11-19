@@ -27,3 +27,10 @@ USER 10001:10001
 CMD ["pytest", "-q", "-p", "no:cacheprovider"]
 
 FROM runtime AS production
+USER root
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/* \
+    && python -m pip uninstall -y pip \
+    && rm -rf /usr/local/lib/python3.13/ensurepip
+USER 10001:10001

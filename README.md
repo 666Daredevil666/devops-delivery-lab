@@ -43,3 +43,17 @@ docker compose start db
 ```
 
 `docker compose down` retains data. `docker compose --profile test down -v` removes the lab's containers and database volume.
+
+## CI
+
+GitHub Actions runs Ruff, PostgreSQL integration tests, a runtime smoke check and a Trivy image scan on pushes and pull requests.
+The scan blocks on `HIGH` and `CRITICAL` vulnerabilities with available fixes, covering OS and application packages.
+
+After a successful push to `main`, the publication job pushes the scanned image to:
+
+```text
+ghcr.io/666daredevil666/devops-delivery-lab:sha-<full-commit-sha>
+```
+
+The `image-digest-<full-commit-sha>` workflow artifact contains the immutable `ghcr.io/...@sha256:...` reference.
+Publication uses `GITHUB_TOKEN`; pull requests run checks with read-only repository permissions.

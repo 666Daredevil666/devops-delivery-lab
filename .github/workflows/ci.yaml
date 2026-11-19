@@ -1,0 +1,140 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  COMPOSE_PROJECT_NAME: ci-${{ github.run_id }}
+  APP_PORT: "18080"
+  IMAGE_TAG: devops-delivery-lab:${{ github.sha }}
+  TRIVY_IMAGE: aquasec/trivy@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb # 0.76.2
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install development dependencies
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Check code style
+        run: |
+          ruff check .
+          ruff format --check .
+
+      - name: Configure local stack
+        run: cp .env.example .env
+
+      - name: Run PostgreSQL integration tests
+        run: docker compose --profile test run --build --rm tests
+
+      - name: Start application
+        run: docker compose up --build -d --wait --wait-timeout 120
+
+      - name: Check running application
+        run: python scripts/smoke.py --base-url http://127.0.0.1:18080
+
+      - name: Export candidate image
+        run: |
+          docker tag devops-delivery-lab:local "$IMAGE_TAG"
+          docker save --output "$RUNNER_TEMP/image.tar" "$IMAGE_TAG"
+
+      - name: Scan image for fixable high and critical vulnerabilities
+        run: |
+          mkdir -p "$RUNNER_TEMP/trivy-cache"
+          docker run --rm \
+            --mount "type=bind,source=$RUNNER_TEMP/image.tar,target=/image.tar,readonly" \
+            --mount "type=bind,source=$RUNNER_TEMP/trivy-cache,target=/root/.cache/trivy" \
+            "$TRIVY_IMAGE" image \
+            --input /image.tar \
+            --scanners vuln \
+            --severity HIGH,CRITICAL \
+            --ignore-unfixed \
+            --exit-code 1 \
+            --no-progress \
+            --timeout 10m
+
+      - name: Save scanned image for publication
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scanned-image-${{ github.sha }}
+          path: ${{ runner.temp }}/image.tar
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Print service logs on failure
+        if: failure()
+        run: docker compose --profile test logs --no-color --tail 100
+
+      - name: Remove local stack
+        if: always()
+        run: docker compose --profile test down --volumes --remove-orphans
+
+  publish:
+    needs: checks
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download scanned image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scanned-image-${{ github.sha }}
+          path: ${{ runner.temp }}
+
+      - name: Load scanned image
+        run: docker load --input "$RUNNER_TEMP/image.tar"
+
+      - name: Log in to GHCR
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Push commit-tagged image and record digest
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          reference="$image:sha-$GITHUB_SHA"
+          docker tag "$IMAGE_TAG" "$reference"
+          docker push "$reference"
+          docker image inspect --format '{{index .RepoDigests 0}}' "$reference" \
+            > "$RUNNER_TEMP/image-digest.txt"
+
+      - name: Save immutable image reference
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-digest-${{ github.sha }}
+          path: ${{ runner.temp }}/image-digest.txt
+          retention-days: 30
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Log out of GHCR
+        if: always()
+        run: docker logout ghcr.io
